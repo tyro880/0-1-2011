@@ -3,8 +3,9 @@ import os
 import json
 import time
 import platform
+import shutil
 from datetime import datetime
-from typing import Optional, List, Dict, Any, Callable
+from typing import Optional, List, Dict, Any, Callable, Tuple
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QListWidget, QListWidgetItem, QLineEdit, QPushButton, QLabel,
@@ -13,7 +14,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import (
     Qt, QTimer, QPoint, QPropertyAnimation, QEasingCurve,
-    QRect, QSize, pyqtSignal, QObject
+    QRect, QSize, pyqtSignal, QObject, QAbstractNativeEventFilter
 )
 from PyQt5.QtGui import (
     QPainter, QColor, QPen, QBrush, QPixmap, QIcon,
@@ -26,22 +27,90 @@ from io import BytesIO
 IS_WINDOWS = platform.system() == "Windows"
 
 
-GetAsyncKeyState: Optional[Callable] = None
 if IS_WINDOWS:
     try:
         import ctypes
         from ctypes import wintypes
         
-        GetAsyncKeyState = ctypes.windll.user32.GetAsyncKeyState
-        GetAsyncKeyState.argtypes = [wintypes.INT]
-        GetAsyncKeyState.restype = wintypes.SHORT
+        user32 = ctypes.windll.user32
+        
+        RegisterHotKey = user32.RegisterHotKey
+        RegisterHotKey.argtypes = [wintypes.HWND, wintypes.INT, wintypes.UINT, wintypes.UINT]
+        RegisterHotKey.restype = wintypes.BOOL
+        
+        UnregisterHotKey = user32.UnregisterHotKey
+        UnregisterHotKey.argtypes = [wintypes.HWND, wintypes.INT]
+        UnregisterHotKey.restype = wintypes.BOOL
+        
+        MOD_ALT = 0x0001
+        MOD_CONTROL = 0x0002
+        MOD_SHIFT = 0x0004
+        MOD_WIN = 0x0008
+        MOD_NOREPEAT = 0x4000
+        
+        WM_HOTKEY = 0x0312
+        
+        VK_OEM_3 = 0xC0
+        VK_V = 0x56
+        
+        WINDOWS_API_AVAILABLE = True
     except Exception as e:
-        print(f"警告: 无法加载 Windows API，全局热键功能将不可用: {e}")
-        GetAsyncKeyState = None
+        print(f"警告: 无法加载 Windows API: {e}")
+        WINDOWS_API_AVAILABLE = False
+        RegisterHotKey = None
+        UnregisterHotKey = None
+else:
+    WINDOWS_API_AVAILABLE = False
+    RegisterHotKey = None
+    UnregisterHotKey = None
 
 
-VK_CONTROL = 0x11
-VK_OEM_3 = 0xC0
+HOTKEY_ID_PRIMARY = 1
+HOTKEY_ID_SECONDARY = 2
+
+
+class HotkeyNativeEventFilter(QAbstractNativeEventFilter):
+    """Windows 原生消息过滤器 - 用于捕获 WM_HOTKEY 消息
+    
+    实现说明:
+    1. 在 Windows 上，RegisterHotKey 注册的热键会通过 WM_HOTKEY 消息发送
+    2. QAbstractNativeEventFilter 可以拦截 Qt 事件循环中的原生系统消息
+    3. 当收到 WM_HOTKEY 时，根据 hotkey_id 发出对应的信号
+    
+    这种方式相比轮询 GetAsyncKeyState 的优势:
+    - CPU 占用接近 0（事件驱动，不是轮询）
+    - 系统级热键，优先级更高
+    - 不会重复触发（Windows 自动处理）
+    """
+    
+    hotkey_triggered = pyqtSignal(int)
+    
+    def nativeEventFilter(self, event_type, message):
+        """过滤原生系统消息
+        
+        在 Windows 上，message 是 MSG 结构体的指针
+        MSG 结构体定义:
+            - hwnd: 窗口句柄
+            - message: 消息类型 (WM_HOTKEY = 0x0312)
+            - wParam: 热键 ID
+            - lParam: 包含按键信息
+        """
+        global IS_WINDOWS, WINDOWS_API_AVAILABLE, WM_HOTKEY
+        
+        if not IS_WINDOWS or not WINDOWS_API_AVAILABLE:
+            return (False, 0)
+        
+        try:
+            msg = ctypes.wintypes.MSG.from_address(int(message))
+            
+            if msg.message == WM_HOTKEY:
+                hotkey_id = msg.wParam
+                self.hotkey_triggered.emit(hotkey_id)
+                return (True, 0)
+        except Exception:
+            pass
+        
+        return (False, 0)
 
 
 class ClipboardItem:
@@ -92,33 +161,110 @@ class ClipboardItem:
         return item
 
 
-class HistoryManager:
-    """历史记录管理器 - 负责数据持久化"""
+class HistoryManager(QObject):
+    """历史记录管理器 - 负责数据持久化
+    
+    增强功能:
+    1. 目录创建失败时发出警告信号
+    2. JSON 文件损坏时自动备份并重建
+    3. 图片处理异常时跳过并记录错误
+    """
     
     MAX_HISTORY = 100
     IMAGES_DIR = "clipboard_images"
     
-    def __init__(self):
+    warning_signal = pyqtSignal(str)
+    info_signal = pyqtSignal(str)
+    
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self.history: List[ClipboardItem] = []
         self.favorites: List[ClipboardItem] = []
+        self._directory_error: Optional[str] = None
+        self._json_backup_created: List[str] = []
         self.ensure_directories()
         self.load_history()
         self.load_favorites()
     
+    @property
+    def has_directory_error(self) -> bool:
+        """是否有目录创建错误"""
+        return self._directory_error is not None
+    
+    @property
+    def directory_error_message(self) -> Optional[str]:
+        """获取目录错误信息"""
+        return self._directory_error
+    
+    @property
+    def json_backups(self) -> List[str]:
+        """获取创建的备份文件列表"""
+        return self._json_backup_created
+    
     def ensure_directories(self):
-        """确保必要的目录存在"""
-        if not os.path.exists(self.IMAGES_DIR):
-            os.makedirs(self.IMAGES_DIR)
+        """确保必要的目录存在
+        
+        如果创建失败，记录错误信息但不抛出异常
+        """
+        try:
+            if not os.path.exists(self.IMAGES_DIR):
+                os.makedirs(self.IMAGES_DIR)
+        except Exception as e:
+            self._directory_error = f"无法创建图片目录 '{self.IMAGES_DIR}': {e}"
+            print(f"警告: {self._directory_error}")
+    
+    def _backup_and_reset_json(self, filepath: str) -> bool:
+        """备份损坏的 JSON 文件并重置
+        
+        Args:
+            filepath: JSON 文件路径
+        
+        Returns:
+            是否成功备份
+        """
+        if not os.path.exists(filepath):
+            return False
+        
+        try:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            backup_path = f"{filepath}.bak_{timestamp}"
+            shutil.copy2(filepath, backup_path)
+            self._json_backup_created.append(backup_path)
+            print(f"已备份损坏的文件: {filepath} -> {backup_path}")
+            
+            try:
+                os.remove(filepath)
+            except Exception:
+                pass
+            
+            return True
+        except Exception as e:
+            print(f"备份文件失败: {e}")
+            return False
     
     def load_history(self):
-        """加载历史记录"""
-        if os.path.exists("history.json"):
-            try:
-                with open("history.json", "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    self.history = [ClipboardItem.from_dict(item) for item in data]
-            except Exception:
-                self.history = []
+        """加载历史记录
+        
+        如果 JSON 文件损坏，自动备份并重置为空列表
+        """
+        if not os.path.exists("history.json"):
+            self.history = []
+            return
+        
+        try:
+            with open("history.json", "r", encoding="utf-8") as f:
+                data = json.load(f)
+                self.history = [ClipboardItem.from_dict(item) for item in data]
+        except json.JSONDecodeError as e:
+            print(f"history.json 格式损坏: {e}")
+            if self._backup_and_reset_json("history.json"):
+                self.info_signal.emit(
+                    f"历史记录已重置，旧数据备份在 history.json.bak_..."
+                )
+            self.history = []
+        except Exception as e:
+            print(f"加载历史记录失败: {e}")
+            self.history = []
     
     def save_history(self):
         """保存历史记录"""
@@ -129,14 +275,28 @@ class HistoryManager:
             print(f"保存历史记录失败: {e}")
     
     def load_favorites(self):
-        """加载收藏记录"""
-        if os.path.exists("favorites.json"):
-            try:
-                with open("favorites.json", "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    self.favorites = [ClipboardItem.from_dict(item) for item in data]
-            except Exception:
-                self.favorites = []
+        """加载收藏记录
+        
+        如果 JSON 文件损坏，自动备份并重置为空列表
+        """
+        if not os.path.exists("favorites.json"):
+            self.favorites = []
+            return
+        
+        try:
+            with open("favorites.json", "r", encoding="utf-8") as f:
+                data = json.load(f)
+                self.favorites = [ClipboardItem.from_dict(item) for item in data]
+        except json.JSONDecodeError as e:
+            print(f"favorites.json 格式损坏: {e}")
+            if self._backup_and_reset_json("favorites.json"):
+                self.info_signal.emit(
+                    f"收藏夹已重置，旧数据备份在 favorites.json.bak_..."
+                )
+            self.favorites = []
+        except Exception as e:
+            print(f"加载收藏记录失败: {e}")
+            self.favorites = []
     
     def save_favorites(self):
         """保存收藏记录"""
@@ -204,55 +364,86 @@ class HistoryManager:
         """检查是否已收藏"""
         return any(f.id == item_id for f in self.favorites)
     
-    def save_image_thumbnail(self, qimage: QImage) -> tuple:
-        """保存图片缩略图，返回(路径, 原尺寸)"""
+    def save_image_thumbnail(self, qimage: QImage) -> Tuple[Optional[str], Tuple[int, int]]:
+        """保存图片缩略图，返回(路径, 原尺寸)
+        
+        增强的异常处理:
+        - 如果目录创建失败，返回 (None, 尺寸)
+        - 如果 Pillow 无法处理图片格式，返回 (None, 尺寸)
+        - 调用者可以检查返回的路径是否为 None 来判断是否成功
+        """
         original_size = (qimage.width(), qimage.height())
         
-        buffer = BytesIO()
-        qimage.save(buffer, "PNG")
-        buffer.seek(0)
+        if self._directory_error is not None:
+            print(f"跳过图片保存: {self._directory_error}")
+            return (None, original_size)
         
-        pil_image = Image.open(buffer)
-        pil_image.thumbnail((80, 80), Image.LANCZOS)
-        
-        timestamp = int(time.time() * 1000000)
-        image_path = os.path.join(self.IMAGES_DIR, f"img_{timestamp}.png")
-        pil_image.save(image_path, "PNG")
-        
-        return image_path, original_size
+        try:
+            buffer = BytesIO()
+            qimage.save(buffer, "PNG")
+            buffer.seek(0)
+            
+            try:
+                pil_image = Image.open(buffer)
+            except Exception as e:
+                print(f"不支持的图片格式，无法解码: {e}")
+                return (None, original_size)
+            
+            try:
+                pil_image.thumbnail((80, 80), Image.LANCZOS)
+            except Exception as e:
+                print(f"图片缩略图生成失败: {e}")
+                return (None, original_size)
+            
+            timestamp = int(time.time() * 1000000)
+            image_path = os.path.join(self.IMAGES_DIR, f"img_{timestamp}.png")
+            
+            try:
+                pil_image.save(image_path, "PNG")
+            except Exception as e:
+                print(f"图片保存失败: {e}")
+                return (None, original_size)
+            
+            return (image_path, original_size)
+            
+        except Exception as e:
+            print(f"图片处理异常: {e}")
+            return (None, original_size)
 
 
 class GlobalHotkey(QObject):
-    """全局热键管理器 - 使用定时器检测按键状态
+    """全局热键管理器 - 使用 Windows RegisterHotKey API
     
     实现说明:
-    1. 仅在 Windows 平台上可用，使用 GetAsyncKeyState API 检测按键
-    2. 通过 QTimer 每 50ms 轮询一次按键状态
-    3. 检测 Ctrl+` 组合键的按下（边沿触发，避免重复触发）
+    1. 使用 RegisterHotKey API 注册系统级热键，CPU 占用接近 0
+    2. 通过 HotkeyNativeEventFilter 捕获 WM_HOTKEY 消息
+    3. 主热键: Ctrl+`，备用热键: Ctrl+Shift+V
+    4. 如果主热键被占用，自动降级到备用热键并提示用户
     """
     
     hotkey_pressed = pyqtSignal()
+    hotkey_switched = pyqtSignal(str)
     
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.check_hotkey)
-        self.last_state = False
         self._is_available = False
         self._error_message = ""
+        self._registered_id: Optional[int] = None
+        self._current_hotkey_name = ""
+        self._native_filter: Optional[HotkeyNativeEventFilter] = None
         self._check_availability()
         
     def _check_availability(self):
         """检查热键功能是否可用"""
-        global GetAsyncKeyState, IS_WINDOWS
+        global IS_WINDOWS, WINDOWS_API_AVAILABLE, RegisterHotKey
         
         if not IS_WINDOWS:
             self._error_message = f"全局热键仅支持 Windows 系统，当前系统: {platform.system()}"
             self._is_available = False
             return
         
-        if GetAsyncKeyState is None:
-            self._error_message = "无法加载 Windows API (GetAsyncKeyState)"
+        if not WINDOWS_API_AVAILABLE or RegisterHotKey is None:
+            self._error_message = "无法加载 Windows API (RegisterHotKey)"
             self._is_available = False
             return
         
@@ -268,48 +459,95 @@ class GlobalHotkey(QObject):
         """返回不可用的原因"""
         return self._error_message
     
-    def register_hotkey(self):
-        """启动热键检测
+    @property
+    def current_hotkey(self) -> str:
+        """返回当前注册的热键名称"""
+        return self._current_hotkey_name
+    
+    def _register_hotkey_internal(self, hotkey_id: int, modifiers: int, vk: int) -> bool:
+        """内部方法：注册单个热键
         
-        如果热键功能不可用，会打印警告但不会抛出异常
+        Args:
+            hotkey_id: 热键标识符
+            modifiers: MOD_CONTROL, MOD_SHIFT 等组合
+            vk: 虚拟键码
+        
+        Returns:
+            是否注册成功
         """
+        global RegisterHotKey, MOD_NOREPEAT
+        
+        if RegisterHotKey is None:
+            return False
+        
+        try:
+            mods = modifiers | MOD_NOREPEAT
+            result = RegisterHotKey(None, hotkey_id, mods, vk)
+            return bool(result)
+        except Exception:
+            return False
+    
+    def _on_hotkey_triggered(self, hotkey_id: int):
+        """热键触发回调"""
+        if hotkey_id == self._registered_id:
+            self.hotkey_pressed.emit()
+    
+    def register_hotkey(self) -> Tuple[bool, str]:
+        """注册全局热键
+        
+        优先尝试注册 Ctrl+`，如果失败则尝试 Ctrl+Shift+V
+        
+        Returns:
+            (是否成功注册, 当前热键名称或错误信息)
+        """
+        global IS_WINDOWS, WINDOWS_API_AVAILABLE, RegisterHotKey
+        global MOD_CONTROL, MOD_SHIFT, VK_OEM_3, VK_V
+        global HOTKEY_ID_PRIMARY, HOTKEY_ID_SECONDARY
+        
         if not self._is_available:
             print(f"警告: 全局热键功能不可用 - {self._error_message}")
             print("提示: 可以通过点击系统托盘图标来显示/隐藏主窗口")
-            return
-        
-        self.timer.start(50)
-    
-    def stop(self):
-        """停止热键检测"""
-        self.timer.stop()
-    
-    def check_hotkey(self):
-        """检测 Ctrl+` 组合键
-        
-        使用边沿检测：只有当按键状态从"未按下"变为"按下"时才触发
-        这样可以避免按住按键时重复触发
-        """
-        global GetAsyncKeyState
-        
-        if not self._is_available or GetAsyncKeyState is None:
-            return
+            return (False, self._error_message)
         
         try:
-            ctrl_pressed = GetAsyncKeyState(VK_CONTROL) & 0x8000
-            grave_pressed = GetAsyncKeyState(VK_OEM_3) & 0x8000
+            self._native_filter = HotkeyNativeEventFilter()
+            self._native_filter.hotkey_triggered.connect(self._on_hotkey_triggered)
+            QApplication.instance().installNativeEventFilter(self._native_filter)
             
-            current_state = bool(ctrl_pressed and grave_pressed)
+            if self._register_hotkey_internal(HOTKEY_ID_PRIMARY, MOD_CONTROL, VK_OEM_3):
+                self._registered_id = HOTKEY_ID_PRIMARY
+                self._current_hotkey_name = "Ctrl+`"
+                return (True, self._current_hotkey_name)
             
-            if current_state and not self.last_state:
-                self.hotkey_pressed.emit()
+            print("提示: 热键 Ctrl+` 被占用，尝试备用热键...")
             
-            self.last_state = current_state
-        except Exception as e:
-            print(f"热键检测出错: {e}")
-            self.stop()
+            if self._register_hotkey_internal(HOTKEY_ID_SECONDARY, MOD_CONTROL | MOD_SHIFT, VK_V):
+                self._registered_id = HOTKEY_ID_SECONDARY
+                self._current_hotkey_name = "Ctrl+Shift+V"
+                self.hotkey_switched.emit(self._current_hotkey_name)
+                print(f"提示: 已切换到备用热键 {self._current_hotkey_name}")
+                return (True, self._current_hotkey_name)
+            
+            self._error_message = "所有热键均被占用"
             self._is_available = False
+            return (False, self._error_message)
+            
+        except Exception as e:
             self._error_message = str(e)
+            self._is_available = False
+            return (False, self._error_message)
+    
+    def stop(self):
+        """注销热键"""
+        global UnregisterHotKey
+        
+        if self._registered_id is not None and UnregisterHotKey is not None:
+            try:
+                UnregisterHotKey(None, self._registered_id)
+            except Exception:
+                pass
+        
+        self._registered_id = None
 
 
 class ClipboardListener(QObject):
@@ -367,18 +605,29 @@ class ClipboardListener(QObject):
         self.clipboard_changed.emit(item)
     
     def _process_image(self, image: QImage):
-        """处理图片内容"""
+        """处理图片内容
+        
+        增强的异常处理:
+        - 如果图片保存失败（格式不支持、目录错误等），仍然创建记录
+        - 但将 preview 设置为"不支持的图片格式"
+        - 图片内容本身仍然保存在内存中，可以正常复制
+        """
         try:
             image_path, original_size = self.history_manager.save_image_thumbnail(image)
             source = self._get_active_window_title()
             
+            if image_path is None:
+                preview = "不支持的图片格式"
+            else:
+                preview = f"图片 {original_size[0]}×{original_size[1]}"
+            
             item = ClipboardItem(
                 item_type="image",
-                preview=f"图片 {original_size[0]}×{original_size[1]}",
+                preview=preview,
                 content=image,
                 timestamp=time.time(),
                 source=source,
-                image_path=image_path,
+                image_path=image_path if image_path else "",
                 image_size=original_size
             )
             
@@ -434,10 +683,16 @@ class ClipboardListener(QObject):
 
 
 class ToastNotification(QWidget):
-    """自定义气泡通知 - 右下角淡入淡出"""
+    """自定义气泡通知 - 右下角淡入淡出
+    
+    增强功能:
+    1. 使用 QScreen.availableGeometry 获取可用区域（避开任务栏）
+    2. 多显示器环境下跟随主窗口所在屏幕
+    """
     
     def __init__(self, message: str, parent=None):
         super().__init__(parent)
+        self._parent_window = parent
         self.setWindowFlags(
             Qt.FramelessWindowHint |
             Qt.WindowStaysOnTopHint |
@@ -447,10 +702,8 @@ class ToastNotification(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         
-        # 设置窗口大小和位置
-        self.setFixedSize(200, 60)
+        self.setFixedSize(220, 60)
         
-        # 布局
         layout = QVBoxLayout(self)
         layout.setContentsMargins(15, 10, 15, 10)
         
@@ -463,10 +716,9 @@ class ToastNotification(QWidget):
             }
         """)
         self.label.setAlignment(Qt.AlignCenter)
+        self.label.setWordWrap(True)
         layout.addWidget(self.label)
         
-        # 动画效果
-        self.opacity = 1.0
         self.fade_in_animation = QPropertyAnimation(self, b"windowOpacity")
         self.fade_in_animation.setDuration(300)
         self.fade_in_animation.setStartValue(0.0)
@@ -480,19 +732,52 @@ class ToastNotification(QWidget):
         self.fade_out_animation.setEasingCurve(QEasingCurve.InOutQuad)
         self.fade_out_animation.finished.connect(self.close)
         
-        # 显示定时器
         self.hide_timer = QTimer(self)
         self.hide_timer.setSingleShot(True)
         self.hide_timer.timeout.connect(self.start_fade_out)
     
+    def _get_target_screen_geometry(self) -> QRect:
+        """获取目标屏幕的可用几何区域
+        
+        策略:
+        1. 如果有父窗口，使用父窗口所在的屏幕
+        2. 否则使用主屏幕
+        3. 使用 availableGeometry 而不是 geometry，以避开任务栏
+        """
+        app = QApplication.instance()
+        
+        if self._parent_window is not None:
+            try:
+                screen = app.screenAt(self._parent_window.pos())
+                if screen:
+                    return screen.availableGeometry()
+            except Exception:
+                pass
+        
+        primary_screen = app.primaryScreen()
+        if primary_screen:
+            return primary_screen.availableGeometry()
+        
+        return QRect(0, 0, 1920, 1080)
+    
     def show_toast(self):
-        """显示通知"""
-        # 定位到右下角
-        screen = QApplication.primaryScreen().geometry()
-        self.move(
-            screen.right() - self.width() - 20,
-            screen.bottom() - self.height() - 20
-        )
+        """显示通知
+        
+        定位策略:
+        - 右下角，距离边缘 10px
+        - 使用 availableGeometry 确保不超出屏幕或被任务栏遮挡
+        - 多显示器下跟随主窗口
+        """
+        screen_geom = self._get_target_screen_geometry()
+        
+        margin = 10
+        x = screen_geom.right() - self.width() - margin
+        y = screen_geom.bottom() - self.height() - margin
+        
+        x = max(screen_geom.left(), x)
+        y = max(screen_geom.top(), y)
+        
+        self.move(x, y)
         self.show()
         self.fade_in_animation.start()
         self.hide_timer.start(2000)
@@ -506,11 +791,129 @@ class ToastNotification(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         
-        # 绘制圆角矩形背景
-        path = QPainter()
         painter.setPen(Qt.NoPen)
         painter.setBrush(QBrush(QColor(60, 60, 60, 230)))
         painter.drawRoundedRect(self.rect(), 10, 10)
+
+
+class TitleBar(QWidget):
+    """自定义标题栏 - 40px 高，深灰色 #333
+    
+    功能:
+    1. 左侧显示"剪贴板历史"白色文字
+    2. 右侧显示最小化和关闭按钮
+    3. 支持鼠标拖拽移动窗口
+    4. 顶部两个圆角（与主窗口整体圆角匹配）
+    """
+    
+    minimize_clicked = pyqtSignal()
+    close_clicked = pyqtSignal()
+    
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(40)
+        self._drag_position = None
+        self._is_dragging = False
+        self._init_ui()
+    
+    def _init_ui(self):
+        self.setStyleSheet("""
+            TitleBar {
+                background-color: #333333;
+                border-top-left-radius: 12px;
+                border-top-right-radius: 12px;
+                border-bottom-left-radius: 0px;
+                border-bottom-right-radius: 0px;
+            }
+        """)
+        
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(15, 0, 10, 0)
+        layout.setSpacing(8)
+        
+        title_label = QLabel("剪贴板历史")
+        title_label.setStyleSheet("""
+            QLabel {
+                color: white;
+                font-size: 15px;
+                font-weight: bold;
+                background: transparent;
+            }
+        """)
+        layout.addWidget(title_label)
+        
+        layout.addStretch()
+        
+        minimize_btn = QPushButton("—")
+        minimize_btn.setFixedSize(30, 30)
+        minimize_btn.setCursor(Qt.PointingHandCursor)
+        minimize_btn.setStyleSheet("""
+            QPushButton {
+                background-color: transparent;
+                border: none;
+                border-radius: 15px;
+                font-size: 18px;
+                color: #aaaaaa;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #555555;
+                color: white;
+            }
+        """)
+        minimize_btn.clicked.connect(self.minimize_clicked)
+        layout.addWidget(minimize_btn)
+        
+        close_btn = QPushButton("×")
+        close_btn.setFixedSize(30, 30)
+        close_btn.setCursor(Qt.PointingHandCursor)
+        close_btn.setStyleSheet("""
+            QPushButton {
+                background-color: transparent;
+                border: none;
+                border-radius: 15px;
+                font-size: 20px;
+                color: #aaaaaa;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #ff5f57;
+                color: white;
+            }
+        """)
+        close_btn.clicked.connect(self.close_clicked)
+        layout.addWidget(close_btn)
+    
+    def mousePressEvent(self, event):
+        """鼠标按下 - 开始拖动"""
+        if event.button() == Qt.LeftButton:
+            self._is_dragging = True
+            main_window = self._get_main_window()
+            if main_window:
+                self._drag_position = event.globalPos() - main_window.frameGeometry().topLeft()
+            event.accept()
+    
+    def mouseMoveEvent(self, event):
+        """鼠标移动 - 拖动窗口"""
+        if self._is_dragging and event.buttons() == Qt.LeftButton and self._drag_position:
+            main_window = self._get_main_window()
+            if main_window:
+                main_window.move(event.globalPos() - self._drag_position)
+            event.accept()
+    
+    def mouseReleaseEvent(self, event):
+        """鼠标释放 - 结束拖动"""
+        self._is_dragging = False
+        self._drag_position = None
+    
+    def _get_main_window(self) -> Optional[QMainWindow]:
+        """获取主窗口引用"""
+        parent = self.parent()
+        while parent:
+            if isinstance(parent, QMainWindow):
+                return parent
+            parent = parent.parent()
+        return None
 
 
 class HistoryListWidgetItem(QWidget):
@@ -600,8 +1003,14 @@ class MainWindow(QMainWindow):
         self.hide()
     
     def _init_ui(self):
-        """初始化UI"""
-        # 窗口基本设置
+        """初始化UI
+        
+        UI 结构:
+        - shadow_container: 带阴影效果的容器
+          - central_widget: 主内容区域（整体圆角 12px）
+            - title_bar: 自定义标题栏（40px 高，深灰色 #333，顶部圆角）
+            - content_area: 白色内容区域（底部圆角）
+        """
         self.setWindowTitle("剪贴板历史管理器")
         self.setFixedSize(600, 500)
         self.setWindowFlags(
@@ -611,14 +1020,12 @@ class MainWindow(QMainWindow):
         )
         self.setAttribute(Qt.WA_TranslucentBackground)
         
-        # 居中显示
         screen = QApplication.primaryScreen().geometry()
         self.move(
             (screen.width() - self.width()) // 2,
             (screen.height() - self.height()) // 2
         )
         
-        # 阴影效果
         self.shadow_container = QWidget(self)
         self.shadow_container.setGeometry(10, 10, 580, 480)
         
@@ -628,7 +1035,6 @@ class MainWindow(QMainWindow):
         shadow.setOffset(0, 0)
         self.shadow_container.setGraphicsEffect(shadow)
         
-        # 主内容区域
         self.central_widget = QWidget(self.shadow_container)
         self.central_widget.setGeometry(0, 0, 580, 480)
         self.central_widget.setStyleSheet("""
@@ -638,67 +1044,30 @@ class MainWindow(QMainWindow):
             }
         """)
         
-        # 主布局
         main_layout = QVBoxLayout(self.central_widget)
-        main_layout.setContentsMargins(15, 15, 15, 15)
-        main_layout.setSpacing(10)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
         
-        # 顶部栏（标题 + 关闭按钮）
-        top_bar = QHBoxLayout()
-        top_bar.setSpacing(10)
+        self.title_bar = TitleBar(self.central_widget)
+        self.title_bar.minimize_clicked.connect(self.hide)
+        self.title_bar.close_clicked.connect(self.hide)
+        main_layout.addWidget(self.title_bar)
         
-        title_label = QLabel("剪贴板历史")
-        title_label.setStyleSheet("""
-            QLabel {
-                font-size: 18px;
-                font-weight: bold;
-                color: #333;
-                background: transparent;
+        self.content_area = QWidget()
+        self.content_area.setStyleSheet("""
+            QWidget {
+                background-color: white;
+                border-bottom-left-radius: 12px;
+                border-bottom-right-radius: 12px;
+                border-top-left-radius: 0px;
+                border-top-right-radius: 0px;
             }
         """)
-        top_bar.addWidget(title_label)
         
-        top_bar.addStretch()
+        content_layout = QVBoxLayout(self.content_area)
+        content_layout.setContentsMargins(15, 10, 15, 15)
+        content_layout.setSpacing(10)
         
-        # 最小化按钮
-        minimize_btn = QPushButton("—")
-        minimize_btn.setFixedSize(30, 30)
-        minimize_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #f0f0f0;
-                border: none;
-                border-radius: 15px;
-                font-size: 16px;
-                color: #666;
-            }
-            QPushButton:hover {
-                background-color: #e0e0e0;
-            }
-        """)
-        minimize_btn.clicked.connect(self.hide)
-        top_bar.addWidget(minimize_btn)
-        
-        # 关闭按钮
-        close_btn = QPushButton("×")
-        close_btn.setFixedSize(30, 30)
-        close_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #ff5f57;
-                border: none;
-                border-radius: 15px;
-                font-size: 16px;
-                color: white;
-            }
-            QPushButton:hover {
-                background-color: #ff3b30;
-            }
-        """)
-        close_btn.clicked.connect(self.hide)
-        top_bar.addWidget(close_btn)
-        
-        main_layout.addLayout(top_bar)
-        
-        # 标签切换
         tab_layout = QHBoxLayout()
         tab_layout.setSpacing(5)
         
@@ -736,9 +1105,8 @@ class MainWindow(QMainWindow):
         tab_layout.addWidget(self.fav_tab_btn)
         
         tab_layout.addStretch()
-        main_layout.addLayout(tab_layout)
+        content_layout.addLayout(tab_layout)
         
-        # 搜索框
         self.search_box = QLineEdit()
         self.search_box.setPlaceholderText("搜索剪贴板内容...")
         self.search_box.setFixedHeight(40)
@@ -757,9 +1125,8 @@ class MainWindow(QMainWindow):
             }
         """)
         self.search_box.textChanged.connect(self._filter_list)
-        main_layout.addWidget(self.search_box)
+        content_layout.addWidget(self.search_box)
         
-        # 历史列表
         self.list_widget = QListWidget()
         self.list_widget.setStyleSheet("""
             QListWidget {
@@ -782,9 +1149,8 @@ class MainWindow(QMainWindow):
         self.list_widget.itemClicked.connect(self._on_item_clicked)
         self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
         self.list_widget.currentRowChanged.connect(self._on_selection_changed)
-        main_layout.addWidget(self.list_widget)
+        content_layout.addWidget(self.list_widget)
         
-        # 底部工具栏
         toolbar = QHBoxLayout()
         toolbar.setSpacing(8)
         
@@ -869,9 +1235,10 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.export_btn)
         
         toolbar.addStretch()
-        main_layout.addLayout(toolbar)
+        content_layout.addLayout(toolbar)
         
-        # 加载历史记录
+        main_layout.addWidget(self.content_area, 1)
+        
         self._refresh_list()
     
     def _init_connections(self):
@@ -1228,35 +1595,68 @@ class ClipboardHistoryApp:
         self.app = QApplication(sys.argv)
         self.app.setQuitOnLastWindowClosed(False)
         
-        # 创建主窗口
         self.main_window = MainWindow()
         
-        # 创建系统托盘
         self.tray_icon = TrayIcon(self.main_window)
         self.tray_icon.show()
         
-        # 创建全局热键
         self.hotkey = GlobalHotkey()
         self.hotkey.hotkey_pressed.connect(self.main_window.toggle_visibility)
-        self.hotkey.register_hotkey()
+        self.hotkey.hotkey_switched.connect(self._on_hotkey_switched)
         
-        # 记录热键可用性状态，用于提示用户
+        success, hotkey_name = self.hotkey.register_hotkey()
+        
         self._hotkey_available = self.hotkey.is_available
+        self._current_hotkey = hotkey_name if success else None
+        
+        self._check_directory_error()
+        self._check_json_backups()
+    
+    def _check_directory_error(self):
+        """检查图片目录是否创建失败，如果是则显示警告"""
+        if self.main_window.history_manager.has_directory_error:
+            QMessageBox.warning(
+                self.main_window,
+                "警告",
+                f"{self.main_window.history_manager.directory_error_message}\n\n"
+                "图片保存功能将不可用，但其他功能正常。"
+            )
+    
+    def _check_json_backups(self):
+        """检查是否有 JSON 文件被备份，如果是则显示提示"""
+        backups = self.main_window.history_manager.json_backups
+        if backups:
+            backup_list = "\n".join([f"  - {os.path.basename(b)}" for b in backups])
+            QMessageBox.information(
+                self.main_window,
+                "提示",
+                f"检测到损坏的数据文件，已自动备份：\n{backup_list}\n\n"
+                "历史记录已重置为空。"
+            )
+    
+    def _on_hotkey_switched(self, new_hotkey: str):
+        """热键切换回调 - 显示提示"""
+        self._current_hotkey = new_hotkey
+        QMessageBox.information(
+            self.main_window,
+            "热键切换",
+            f"原热键 Ctrl+` 被占用，已切换为 {new_hotkey}"
+        )
     
     def _get_startup_message(self) -> str:
-        """获取启动提示消息
-        
-        根据热键功能是否可用，返回不同的提示信息
-        备选方案：点击系统托盘图标显示/隐藏主窗口
-        """
-        if self._hotkey_available:
-            return "程序已启动\n\n快捷键: Ctrl+` 呼出主窗口\n\n也可以点击系统托盘图标"
+        """获取启动提示消息"""
+        if self._hotkey_available and self._current_hotkey:
+            return (
+                f"程序已启动\n\n"
+                f"快捷键: {self._current_hotkey} 呼出主窗口\n\n"
+                f"也可以点击系统托盘图标"
+            )
         else:
             return (
                 "程序已启动\n\n"
                 "⚠️ 全局热键功能不可用\n"
                 f"原因: {self.hotkey.error_message}\n\n"
-                "备选方案: 点击系统托盘图标显示/隐藏主窗口"
+                "请点击系统托盘图标显示/隐藏主窗口"
             )
     
     def _get_message_icon(self) -> int:
