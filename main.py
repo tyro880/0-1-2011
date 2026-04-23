@@ -2,8 +2,9 @@ import sys
 import os
 import json
 import time
+import platform
 from datetime import datetime
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Callable
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QListWidget, QListWidgetItem, QLineEdit, QPushButton, QLabel,
@@ -20,6 +21,27 @@ from PyQt5.QtGui import (
 )
 from PIL import Image
 from io import BytesIO
+
+
+IS_WINDOWS = platform.system() == "Windows"
+
+
+GetAsyncKeyState: Optional[Callable] = None
+if IS_WINDOWS:
+    try:
+        import ctypes
+        from ctypes import wintypes
+        
+        GetAsyncKeyState = ctypes.windll.user32.GetAsyncKeyState
+        GetAsyncKeyState.argtypes = [wintypes.INT]
+        GetAsyncKeyState.restype = wintypes.SHORT
+    except Exception as e:
+        print(f"警告: 无法加载 Windows API，全局热键功能将不可用: {e}")
+        GetAsyncKeyState = None
+
+
+VK_CONTROL = 0x11
+VK_OEM_3 = 0xC0
 
 
 class ClipboardItem:
@@ -201,7 +223,13 @@ class HistoryManager:
 
 
 class GlobalHotkey(QObject):
-    """全局热键管理器 - 使用定时器模拟检测"""
+    """全局热键管理器 - 使用定时器检测按键状态
+    
+    实现说明:
+    1. 仅在 Windows 平台上可用，使用 GetAsyncKeyState API 检测按键
+    2. 通过 QTimer 每 50ms 轮询一次按键状态
+    3. 检测 Ctrl+` 组合键的按下（边沿触发，避免重复触发）
+    """
     
     hotkey_pressed = pyqtSignal()
     
@@ -210,24 +238,64 @@ class GlobalHotkey(QObject):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.check_hotkey)
         self.last_state = False
+        self._is_available = False
+        self._error_message = ""
+        self._check_availability()
         
+    def _check_availability(self):
+        """检查热键功能是否可用"""
+        global GetAsyncKeyState, IS_WINDOWS
+        
+        if not IS_WINDOWS:
+            self._error_message = f"全局热键仅支持 Windows 系统，当前系统: {platform.system()}"
+            self._is_available = False
+            return
+        
+        if GetAsyncKeyState is None:
+            self._error_message = "无法加载 Windows API (GetAsyncKeyState)"
+            self._is_available = False
+            return
+        
+        self._is_available = True
+    
+    @property
+    def is_available(self) -> bool:
+        """返回热键功能是否可用"""
+        return self._is_available
+    
+    @property
+    def error_message(self) -> str:
+        """返回不可用的原因"""
+        return self._error_message
+    
     def register_hotkey(self):
-        """启动热键检测"""
+        """启动热键检测
+        
+        如果热键功能不可用，会打印警告但不会抛出异常
+        """
+        if not self._is_available:
+            print(f"警告: 全局热键功能不可用 - {self._error_message}")
+            print("提示: 可以通过点击系统托盘图标来显示/隐藏主窗口")
+            return
+        
         self.timer.start(50)
     
+    def stop(self):
+        """停止热键检测"""
+        self.timer.stop()
+    
     def check_hotkey(self):
-        """检测 Ctrl+` 组合键"""
+        """检测 Ctrl+` 组合键
+        
+        使用边沿检测：只有当按键状态从"未按下"变为"按下"时才触发
+        这样可以避免按住按键时重复触发
+        """
+        global GetAsyncKeyState
+        
+        if not self._is_available or GetAsyncKeyState is None:
+            return
+        
         try:
-            import ctypes
-            from ctypes import wintypes
-            
-            VK_CONTROL = 0x11
-            VK_OEM_3 = 0xC0  # `~ 键
-            
-            GetAsyncKeyState = ctypes.windll.user32.GetAsyncKeyState
-            GetAsyncKeyState.argtypes = [wintypes.INT]
-            GetAsyncKeyState.restype = wintypes.SHORT
-            
             ctrl_pressed = GetAsyncKeyState(VK_CONTROL) & 0x8000
             grave_pressed = GetAsyncKeyState(VK_OEM_3) & 0x8000
             
@@ -237,8 +305,11 @@ class GlobalHotkey(QObject):
                 self.hotkey_pressed.emit()
             
             self.last_state = current_state
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"热键检测出错: {e}")
+            self.stop()
+            self._is_available = False
+            self._error_message = str(e)
 
 
 class ClipboardListener(QObject):
@@ -1168,15 +1239,43 @@ class ClipboardHistoryApp:
         self.hotkey = GlobalHotkey()
         self.hotkey.hotkey_pressed.connect(self.main_window.toggle_visibility)
         self.hotkey.register_hotkey()
+        
+        # 记录热键可用性状态，用于提示用户
+        self._hotkey_available = self.hotkey.is_available
+    
+    def _get_startup_message(self) -> str:
+        """获取启动提示消息
+        
+        根据热键功能是否可用，返回不同的提示信息
+        备选方案：点击系统托盘图标显示/隐藏主窗口
+        """
+        if self._hotkey_available:
+            return "程序已启动\n\n快捷键: Ctrl+` 呼出主窗口\n\n也可以点击系统托盘图标"
+        else:
+            return (
+                "程序已启动\n\n"
+                "⚠️ 全局热键功能不可用\n"
+                f"原因: {self.hotkey.error_message}\n\n"
+                "备选方案: 点击系统托盘图标显示/隐藏主窗口"
+            )
+    
+    def _get_message_icon(self) -> int:
+        """获取托盘消息图标类型"""
+        if self._hotkey_available:
+            return QSystemTrayIcon.Information
+        else:
+            return QSystemTrayIcon.Warning
     
     def run(self):
         """运行应用程序"""
-        # 显示托盘提示
+        message = self._get_startup_message()
+        icon = self._get_message_icon()
+        
         self.tray_icon.showMessage(
             "剪贴板历史管理器",
-            "程序已启动，按 Ctrl+` 呼出主窗口",
-            QSystemTrayIcon.Information,
-            2000
+            message,
+            icon,
+            5000
         )
         
         sys.exit(self.app.exec_())
